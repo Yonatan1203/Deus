@@ -33,6 +33,7 @@ import {
   CONTROL_UI_TAILNET_HOST,
   CONTROL_UI_TAILNET_LOGINS,
   CONTROL_UI_PORT,
+  DATA_DIR,
 } from './config.js';
 import { startCredentialProxy } from './credential-proxy.js';
 import { parseTailnetLogins } from './control-ui/tailnet.js';
@@ -104,6 +105,8 @@ import { writeGroupsSnapshot, writeTasksSnapshot } from './container-runner.js';
 import { Channel, NewMessage, NewReaction, RegisteredGroup } from './types.js';
 import { logReactionSignal } from './evolution-client.js';
 import { readEnvFile } from './env.js';
+import { parseLoginWatchAccounts, startLoginWatch } from './login-watch.js';
+import { notifyOperator } from './control-ui/operator-notice.js';
 import { resolveGroupFolderPath } from './group-folder.js';
 import { resolveVaultPath } from './solutions/store.js';
 import { containerWritableRoots } from './container-mounter.js';
@@ -201,10 +204,13 @@ async function main(): Promise<void> {
   registry.register(createLlamaCppRuntime(backendDeps));
   logger.info({ backends: registry.list() }, 'Backend registry initialized');
 
+  let stopLoginWatch: () => void = () => {};
+
   // Graceful shutdown handlers
   const shutdown = async (signal: string) => {
     logger.info({ signal }, 'Shutdown signal received');
     stopLinearDispatcher();
+    stopLoginWatch();
     for (const srv of webhookServers) srv.close();
     ingressTunnel?.stop();
     proxyServer.close();
@@ -553,6 +559,26 @@ async function main(): Promise<void> {
         'Run /add-whatsapp or /add-telegram in Claude Code to add one.',
     );
   }
+
+  // After the channels connect, so a notice due at startup can be delivered.
+  // Tell the operator when a Claude account's background supervisor loses
+  // its login (its sessions drop off Remote Control until someone runs /login).
+  stopLoginWatch = startLoginWatch({
+    accounts: parseLoginWatchAccounts(
+      process.env.LOGIN_WATCH_ACCOUNTS ??
+        readEnvFile(['LOGIN_WATCH_ACCOUNTS']).LOGIN_WATCH_ACCOUNTS,
+      (msg) => logger.warn({ event: 'login_watch_config' }, msg),
+    ),
+    statePath: path.join(DATA_DIR, 'login-watch.json'),
+    notify: (text) =>
+      notifyOperator(
+        {
+          runtime: { registeredGroups: () => state.registeredGroups },
+          channels: () => channels,
+        },
+        text,
+      ),
+  });
 
   // Gmail triage: owns the synthetic TRIAGE_JID chat (never a gmail: chat, so
   // agent output can't become an email). Inert until that group is registered.
